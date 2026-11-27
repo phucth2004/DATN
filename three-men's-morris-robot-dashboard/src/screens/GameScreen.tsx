@@ -50,18 +50,19 @@ export const GameScreen: React.FC<GameScreenProps> = ({
   const [winner, setWinner] = useState<1 | 2 | null>(null);
   const [winningLine, setWinningLine] = useState<number[] | null>(null);
   const [isDraw, setIsDraw] = useState<boolean>(false);
+  const [drawReason, setDrawReason] = useState<string | null>(null);
   const [showVictoryModal, setShowVictoryModal] = useState<boolean>(false);
 
   // 6 Autonomous Vehicles state
   const [robots, setRobots] = useState<RobotInfo[]>([
     // Team 1 (Player 1)
-    { id: 1, team: 1, name: 'Rover-01', status: 'idle', currentNode: null, targetNode: null, signalDbm: -42, macAddress: '24:DC:C3:01', speedPwm: 180, firmwareVersion: 'v2.1' },
-    { id: 2, team: 1, name: 'Rover-02', status: 'idle', currentNode: null, targetNode: null, signalDbm: -45, macAddress: '24:DC:C3:02', speedPwm: 180, firmwareVersion: 'v2.1' },
-    { id: 3, team: 1, name: 'Rover-03', status: 'idle', currentNode: null, targetNode: null, signalDbm: -39, macAddress: '24:DC:C3:03', speedPwm: 180, firmwareVersion: 'v2.1' },
+    { id: 1, team: 1, name: 'Rover-01', status: 'idle', currentNode: null, targetNode: null, signalDbm: -42, macAddress: '70:4B:CA:6D:8F:AC', speedPwm: 180, firmwareVersion: 'v2.4' },
+    { id: 2, team: 1, name: 'Rover-02', status: 'idle', currentNode: null, targetNode: null, signalDbm: -45, macAddress: 'A8:42:E3:4A:29:AC', speedPwm: 180, firmwareVersion: 'v2.4' },
+    { id: 3, team: 1, name: 'Rover-03', status: 'idle', currentNode: null, targetNode: null, signalDbm: -39, macAddress: 'CC:DB:A7:2D:D6:4C', speedPwm: 180, firmwareVersion: 'v2.4' },
     // Team 2 (Player 2 or AI)
-    { id: 4, team: 2, name: 'Rover-04', status: 'idle', currentNode: null, targetNode: null, signalDbm: -41, macAddress: '24:DC:C3:04', speedPwm: 180, firmwareVersion: 'v2.1' },
-    { id: 5, team: 2, name: 'Rover-05', status: 'idle', currentNode: null, targetNode: null, signalDbm: -44, macAddress: '24:DC:C3:05', speedPwm: 180, firmwareVersion: 'v2.1' },
-    { id: 6, team: 2, name: 'Rover-06', status: 'idle', currentNode: null, targetNode: null, signalDbm: -40, macAddress: '24:DC:C3:06', speedPwm: 180, firmwareVersion: 'v2.1' },
+    { id: 4, team: 2, name: 'Rover-04', status: 'idle', currentNode: null, targetNode: null, signalDbm: -41, macAddress: 'F0:08:D1:7C:13:D8', speedPwm: 180, firmwareVersion: 'v2.4' },
+    { id: 5, team: 2, name: 'Rover-05', status: 'idle', currentNode: null, targetNode: null, signalDbm: -44, macAddress: '04:83:08:59:43:6C', speedPwm: 180, firmwareVersion: 'v2.4' },
+    { id: 6, team: 2, name: 'Rover-06', status: 'idle', currentNode: null, targetNode: null, signalDbm: -40, macAddress: 'B0:3F:D3:5B:44:60', speedPwm: 180, firmwareVersion: 'v2.4' },
   ]);
 
   // UI Selection & Movement Animation states
@@ -74,6 +75,8 @@ export const GameScreen: React.FC<GameScreenProps> = ({
   const [lastAStarLog, setLastAStarLog] = useState<AStarLog | null>(null);
   const [lastMinimaxLog, setLastMinimaxLog] = useState<MinimaxLog | null>(null);
   const [pipelineStatus, setPipelineStatus] = useState<string>('Hệ thống sẵn sàng');
+  const [aiLessonsLearned, setAiLessonsLearned] = useState<number>(0);
+  const [aiUsedExperience, setAiUsedExperience] = useState<boolean>(false);
 
   const animationTimerRef = useRef<any>(null);
   const robotsRef = useRef<RobotInfo[]>(robots);
@@ -89,23 +92,6 @@ export const GameScreen: React.FC<GameScreenProps> = ({
 
   // The backend is authoritative. The browser only animates confirmed events.
   useEffect(() => {
-    wsService.connect();
-    wsService.send({ type: 'join_game', mode: gameMode, player_team: humanTeam, first_player: firstPlayer });
-
-    // Gửi màu LED cho cả 2 đội ngay khi bắt đầu game
-    const hexToRgb = (hex: string) => {
-      const h = hex.replace('#', '');
-      return {
-        r: parseInt(h.substring(0, 2), 16),
-        g: parseInt(h.substring(2, 4), 16),
-        b: parseInt(h.substring(4, 6), 16),
-      };
-    };
-    const c1 = hexToRgb(teamColors.team1);
-    const c2 = hexToRgb(teamColors.team2);
-    wsService.send({ type: 'set_team_color', team: 1, ...c1, brightness: 200 });
-    wsService.send({ type: 'set_team_color', team: 2, ...c2, brightness: 200 });
-
     const unsubscribe = wsService.subscribe((event) => {
       if (event.type === 'game_state') {
         setBoard(event.board);
@@ -114,13 +100,21 @@ export const GameScreen: React.FC<GameScreenProps> = ({
         setTurnCount(event.turn_count);
         setWinner(event.winner);
         setWinningLine(event.winning_line);
-        if (event.winner) {
+        setIsDraw(Boolean(event.is_draw));
+        setDrawReason(event.draw_reason ?? null);
+        if (event.winner || event.is_draw) {
           setTimeout(() => setShowVictoryModal(true), 1500);
         } else {
           setShowVictoryModal(false);
         }
         setIsAiThinking(false);
-        setPipelineStatus(event.winner ? 'VÁN CỜ ĐÃ KẾT THÚC' : 'HỆ THỐNG SẴN SÀNG');
+        setPipelineStatus(
+          event.is_draw
+            ? 'VÁN CỜ HÒA - ĐÃ DỪNG ĐIỀU PHỐI XE'
+            : event.winner
+            ? 'VÁN CỜ ĐÃ KẾT THÚC'
+            : 'HỆ THỐNG SẴN SÀNG',
+        );
         // Re-derive robots currentNode from authoritative board so frontend
         // and backend stay in sync even after evasion / restore sequences.
         setRobots((prev) => {
@@ -148,10 +142,32 @@ export const GameScreen: React.FC<GameScreenProps> = ({
         setIsAiThinking(false);
         setActiveMoveStep(null);
         setAnimatedRobotPos(null);
-        setPipelineStatus(`VÁN CỜ KẾT THÚC - ĐỘI ${event.winner === 1 ? 'XANH' : 'CAM'} THẮNG`);
+        if (event.is_draw) {
+          const reasonLabel =
+            event.draw_reason === 'fifty_move_rule' ? 'QUÁ 50 NƯỚC DI CHUYỂN' : 'LẶP TRẠNG THÁI 5 LẦN';
+          setPipelineStatus(`VÁN CỜ HÒA (${reasonLabel}) - ĐÃ DỪNG ĐIỀU PHỐI XE`);
+          wsService.addLog('info', `Tuyên bố HÒA (${reasonLabel}): Tự động dừng điều phối xe để bảo vệ pin và tránh trôi sai số Encoder.`);
+        } else {
+          if (typeof event.losses_learned === 'number') {
+            setAiLessonsLearned(event.losses_learned);
+          }
+          if (event.ai_learned) {
+            setPipelineStatus(
+              `ĐỘI ${event.winner === 1 ? 'XANH' : 'CAM'} THẮNG — 🧠 AI ĐÃ RÚT KINH NGHIỆM (BÀI HỌC #${event.losses_learned ?? 1})`,
+            );
+            wsService.addLog(
+              'info',
+              `🧠 AI Rút kinh nghiệm sau ván thua: Đã phạt ngược chuỗi nước đi bị sập bẫy và ghi nhớ vào Bộ nhớ Kinh nghiệm (#${event.losses_learned ?? 1}) để ván sau khắc phục!`,
+            );
+          } else {
+            setPipelineStatus(`VÁN CỜ KẾT THÚC - ĐỘI ${event.winner === 1 ? 'XANH' : 'CAM'} THẮNG`);
+          }
+        }
         // Đợi 1500ms (1.5s) cho xe chạy xong animation / chạy đến đích vật lý
         setTimeout(() => {
           setWinner(event.winner);
+          setIsDraw(Boolean(event.is_draw));
+          setDrawReason(event.draw_reason ?? null);
           setPhase('game_over');
           setShowVictoryModal(true);
         }, 1500);
@@ -165,10 +181,19 @@ export const GameScreen: React.FC<GameScreenProps> = ({
 
       if (event.type === 'ai_decision') {
         setIsAiThinking(false);
-        setPipelineStatus(`AI CHỌN XE #${event.robot_id} -> Ô #${event.to}`);
+        const usedExp = Boolean(event.used_experience);
+        setAiUsedExperience(usedExp);
+        if (typeof event.losses_learned === 'number') {
+          setAiLessonsLearned(event.losses_learned);
+        }
+        setPipelineStatus(
+          usedExp
+            ? `🛡️ AI ÁP DỤNG KINH NGHIỆM PHÁ BẪY: XE #${event.robot_id} -> Ô #${event.to}`
+            : `AI CHỌN XE #${event.robot_id} -> Ô #${event.to}`,
+        );
         setLastMinimaxLog({
           evalScore: event.eval_score,
-          depth: 4,
+          depth: event.depth ?? 8,
           nodesSearched: event.nodes_searched,
           chosenPiece: event.robot_id,
           chosenMove: { from: event.from, to: event.to },
@@ -316,6 +341,25 @@ export const GameScreen: React.FC<GameScreenProps> = ({
       }
     });
 
+    if (!wsService.isSimulated) {
+      wsService.connect();
+    }
+    wsService.send({ type: 'join_game', mode: gameMode, player_team: humanTeam, first_player: firstPlayer });
+
+    // Gửi màu LED cho cả 2 đội ngay khi bắt đầu game
+    const hexToRgb = (hex: string) => {
+      const h = hex.replace('#', '');
+      return {
+        r: parseInt(h.substring(0, 2), 16),
+        g: parseInt(h.substring(2, 4), 16),
+        b: parseInt(h.substring(4, 6), 16),
+      };
+    };
+    const c1 = hexToRgb(teamColors.team1);
+    const c2 = hexToRgb(teamColors.team2);
+    wsService.send({ type: 'set_team_color', team: 1, ...c1, brightness: 200 });
+    wsService.send({ type: 'set_team_color', team: 2, ...c2, brightness: 200 });
+
     return () => {
       unsubscribe();
       wsService.disconnect();
@@ -332,7 +376,7 @@ export const GameScreen: React.FC<GameScreenProps> = ({
 
   // Handle clicking on a Robot Piece
   const handleRobotClick = (robotId: number) => {
-    if (activeMoveStep !== null || isAiThinking || winner !== null) return;
+    if (activeMoveStep !== null || isAiThinking || winner !== null || isDraw) return;
 
     // Check if it's AI's turn in PVA
     if (gameMode === 'pva' && currentPlayer !== humanTeam) return;
@@ -377,8 +421,38 @@ export const GameScreen: React.FC<GameScreenProps> = ({
 
   // Handle clicking on a Board Node
   const handleNodeClick = (nodeId: number) => {
-    if (activeMoveStep !== null || isAiThinking || winner !== null) return;
-    if (selectedRobotId === null) return;
+    if (activeMoveStep !== null || isAiThinking || winner !== null || isDraw) return;
+    if (gameMode === 'pva' && currentPlayer !== humanTeam) return;
+
+    // Nếu người chơi click vào một ô đang có xe của chính đội mình -> chọn xe đó
+    const robotAtClickedNode = robots.find((r) => r.currentNode === nodeId);
+    if (robotAtClickedNode && robotAtClickedNode.team === currentPlayer && !isDropPhase) {
+      handleRobotClick(robotAtClickedNode.id);
+      return;
+    }
+
+    // Nếu đang ở giai đoạn Đặt quân (Drop phase) mà người chơi ấn thẳng vào ô trống
+    // trên bàn cờ (chưa ấn chọn xe ở bãi đỗ) -> tự động lấy xe đầu tiên còn trong bãi đỗ của đội đó!
+    if (selectedRobotId === null) {
+      if (isDropPhase && board[nodeId] === null) {
+        const autoBayRobot = robots.find((r) => r.team === currentPlayer && r.currentNode === null);
+        if (!autoBayRobot) {
+          sound.playError();
+          return;
+        }
+        sound.playSelect();
+        setSelectedRobotId(autoBayRobot.id);
+        wsService.send({
+          type: 'select_move',
+          player: currentPlayer,
+          robot_id: autoBayRobot.id,
+          from_node: null,
+          to_node: nodeId,
+        });
+        setPipelineStatus(`ĐÃ GỬI YÊU CẦU XE #${autoBayRobot.id} -> Ô #${nodeId}`);
+      }
+      return;
+    }
 
     // Must be a valid destination
     if (!validDestinations.includes(nodeId)) {
@@ -409,6 +483,7 @@ export const GameScreen: React.FC<GameScreenProps> = ({
     setWinner(null);
     setWinningLine(null);
     setIsDraw(false);
+    setDrawReason(null);
     setShowVictoryModal(false);
     setSelectedRobotId(null);
     setValidDestinations([]);
@@ -545,6 +620,11 @@ export const GameScreen: React.FC<GameScreenProps> = ({
                     ROBOT #{activeMoveStep.robotId}
                   </span>
                 )}
+                {gameMode === 'pva' && aiLessonsLearned > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-purple-500/20 border border-purple-400/50 text-purple-300 text-[10px] font-bold">
+                    🧠 AI Đã học: {aiLessonsLearned} thế bẫy{aiUsedExperience ? ' • Đang khắc phục' : ''}
+                  </span>
+                )}
               </div>
               {/* Waypoint sequence breadcrumb */}
               {activeMoveStep && (
@@ -656,10 +736,11 @@ export const GameScreen: React.FC<GameScreenProps> = ({
       </footer>
 
       {/* Victory / Draw Celebration Modal */}
-      {winner !== null && showVictoryModal && (
+      {(winner !== null || isDraw) && showVictoryModal && (
         <VictoryModal
           winner={winner}
           isDraw={isDraw}
+          drawReason={drawReason}
           gameMode={gameMode}
           onPlayAgain={handleRestart}
           onBackToMenu={onBackToMenu}
@@ -668,7 +749,7 @@ export const GameScreen: React.FC<GameScreenProps> = ({
       )}
 
       {/* Floating button to re-open victory modal if user dismissed it to inspect board */}
-      {winner !== null && !showVictoryModal && (
+      {(winner !== null || isDraw) && !showVictoryModal && (
         <div className="fixed bottom-6 right-6 z-40 animate-bounce">
           <button
             onClick={() => setShowVictoryModal(true)}

@@ -10,7 +10,9 @@ export type WSClientAction =
   | { type: 'ping' }
   | { type: 'emergency_stop' }
   | { type: 'calibrate_camera' }
-  | { type: 'set_team_color'; team: 1 | 2; r: number; g: number; b: number; brightness: number };
+  | { type: 'set_team_color'; team: 1 | 2; r: number; g: number; b: number; brightness: number }
+  | { type: 'set_simulation_mode'; enabled: boolean }
+  | { type: 'hardware_check'; serial_device?: string };
 
 export type WSServerEvent =
   | { type: 'hello_ack'; mode?: GameMode; player_team?: 1 | 2; first_player?: 1 | 2 }
@@ -24,6 +26,8 @@ export type WSServerEvent =
       turn_count: number;
       winner: 1 | 2 | null;
       winning_line: number[] | null;
+      is_draw?: boolean;
+      draw_reason?: string | null;
     }
   | {
       type: 'move_start';
@@ -51,9 +55,13 @@ export type WSServerEvent =
     }
   | {
       type: 'game_over';
-      winner: 1 | 2;
+      winner: 1 | 2 | null;
+      is_draw?: boolean;
+      draw_reason?: string | null;
       winning_line: number[];
       board: (number | null)[];
+      ai_learned?: boolean;
+      losses_learned?: number;
     }
   | {
       type: 'evasion_step';
@@ -74,6 +82,32 @@ export type WSServerEvent =
       brightness: number;
     }
   | {
+      type: 'simulation_mode';
+      enabled: boolean;
+    }
+  | {
+      type: 'hardware_check_result';
+      ready: boolean;
+      simulation_mode: boolean;
+      camera_online: boolean;
+      camera_calibrated: boolean;
+      missing_corners: number[];
+      markers_seen: number[];
+      coordinator_connected: boolean;
+      coordinator_device: string;
+      coordinator_error: string | null;
+      active_peers?: number;
+      online_ids?: number[];
+      missing_ids?: number[];
+      robots: {
+        robot_id: number;
+        team: 1 | 2;
+        espnow_ok: boolean;
+        qr_seen: boolean;
+        heading_deg: number | null;
+      }[];
+    }
+  | {
       type: 'ai_thinking';
       player: 1 | 2;
       depth: number;
@@ -83,9 +117,12 @@ export type WSServerEvent =
       robot_id: number;
       from: number | null;
       to: number;
+      depth?: number;
       eval_score: number;
       nodes_searched: number;
       calc_ms: number;
+      used_experience?: boolean;
+      losses_learned?: number;
     }
   | {
       type: 'astar_result';

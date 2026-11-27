@@ -10,8 +10,8 @@ from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .board_planner import MotionPath, direct_move_trajectory, plan_node_route, pose_to_node_trajectory, route_to_trajectory
-from .board_model import BOARD_NEIGHBORS, PointMm
-from .minimax import MinimaxDecision, choose_move
+from .board_model import BOARD_NEIGHBORS, Board, PointMm
+from .minimax import DEFAULT_EXPERIENCE, ExperienceMemory, MinimaxDecision, choose_move
 from .morris_game import GameState, IllegalMove, Move, apply_move, new_game
 
 Event = Dict[str, Any]
@@ -83,6 +83,8 @@ class MorrisBackend:
     camera_confidence: float = 0.0
     last_error: Optional[str] = None
     physical_position_valid: bool = True
+    experience: ExperienceMemory = field(default_factory=lambda: DEFAULT_EXPERIENCE)
+    match_history: List[Tuple[Board, int, Optional[int], int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.robots:
@@ -110,6 +112,8 @@ class MorrisBackend:
             turn_count=self.state.turn_count,
             winner=self.state.winner,
             winning_line=list(self.state.winning_line) if self.state.winning_line else None,
+            is_draw=self.state.is_draw,
+            draw_reason=self.state.draw_reason,
         )
 
     def reset(
@@ -135,6 +139,7 @@ class MorrisBackend:
         self.move_id = 0
         self.moving_robot_id = None
         self.last_error = None
+        self.match_history.clear()
         for robot in self.robots.values():
             robot.status = "idle"
             robot.current_node = None
@@ -393,6 +398,7 @@ class MorrisBackend:
                     speed_mm_s=MOTION_SPEED_MM_S,
                 )
             self._execute_motion(robot, path, move.target_node)
+            self.match_history.append((self.state.board, move.player, move.source_node, move.target_node))
             self.state = next_state
         except Exception:
             if evasion_stack and not isinstance(self.transport, SimulationTransport):
@@ -431,12 +437,23 @@ class MorrisBackend:
             goal=target_node,
             board=list(self.state.board),
         )
-        if self.state.winner is not None:
+        if self.state.winner is not None or self.state.is_draw:
+            ai_learned = False
+            losses_learned = self.experience.losses_learned
+            if self.mode == "pva" and self.state.winner is not None:
+                ai_player = 2 if self.player_team == 1 else 1
+                stats = self.experience.record_game(self.match_history, self.state.winner, ai_player)
+                ai_learned = self.state.winner != ai_player
+                losses_learned = stats["losses_learned"]
             self._emit(
                 "game_over",
                 winner=self.state.winner,
+                is_draw=self.state.is_draw,
+                draw_reason=self.state.draw_reason,
                 winning_line=list(self.state.winning_line or ()),
                 board=list(self.state.board),
+                ai_learned=ai_learned,
+                losses_learned=losses_learned,
             )
         self.snapshot()
         return event
@@ -457,13 +474,23 @@ class MorrisBackend:
             raise IllegalMove("move belongs to the other player")
         return self.execute_move(move)
 
-    def ai_move(self, depth: int = 4) -> Optional[Event]:
-        if self.mode != "pva" or self.state.current_player == self.player_team:
+    def ai_move(self, depth: int = 8) -> Optional[Event]:
+        if (
+            self.mode != "pva"
+            or self.state.winner is not None
+            or self.state.is_draw
+            or self.state.current_player == self.player_team
+        ):
             return None
         ai_player = 2 if self.player_team == 1 else 1
         self._emit("ai_thinking", player=ai_player, depth=depth)
         started = monotonic()
-        decision: MinimaxDecision = choose_move(self.state, ai_player=ai_player, max_depth=depth)
+        decision: MinimaxDecision = choose_move(
+            self.state,
+            ai_player=ai_player,
+            max_depth=depth,
+            experience=self.experience,
+        )
         if decision.move is None:
             return None
         robot = self.robot_for_move(decision.move)
@@ -473,9 +500,12 @@ class MorrisBackend:
             from_node=decision.move.source_node,
             **{"from": decision.move.source_node},
             to=decision.move.target_node,
+            depth=decision.depth,
             eval_score=decision.score,
             nodes_searched=decision.nodes_searched,
             calc_ms=max(decision.elapsed_ms, int((monotonic() - started) * 1000)),
+            used_experience=decision.used_experience,
+            losses_learned=self.experience.losses_learned,
         )
         return self.execute_move(Move(ai_player, decision.move.source_node, decision.move.target_node, robot.robot_id))
 
@@ -519,6 +549,129 @@ class MorrisBackend:
         set_led_fn = getattr(self.transport, "set_led", None)
         if callable(set_led_fn):
             set_led_fn(robot_id, r, g, b, brightness)
+
+    def set_simulation_mode(self, enabled: bool, hardware_transport: Any = None) -> Event:
+        """Chuyển đổi linh hoạt giữa chế độ Mô phỏng Demo và Phần cứng Thực tế."""
+        if enabled:
+            if not isinstance(self.transport, SimulationTransport):
+                self._saved_hardware_transport = self.transport
+            self.transport = SimulationTransport()
+            self.physical_position_valid = True
+        else:
+            hw = hardware_transport or getattr(self, "_saved_hardware_transport", None)
+            if hw is not None:
+                self.transport = hw
+            self.physical_position_valid = True
+        return self._emit(
+            "simulation_mode",
+            enabled=isinstance(self.transport, SimulationTransport),
+        )
+
+    def hardware_check(self, camera: Any = None, serial_device: str = "/dev/ttyUSB0") -> Event:
+        """Kiểm tra toàn diện phần cứng trước khi vào bàn chơi thực tế:
+        1. Camera USB & Hiệu chuẩn 4 góc ArUco (90..93)
+        2. Kết nối Serial USB tới ESP32 Coordinator
+        3. Gửi gói tin khởi động (ROBOT_CMD_PING) tới 6 xe qua ESP-NOW và kiểm tra phản hồi PONG
+        """
+        # 1. Camera check
+        cam_status: Dict[str, Any] = {}
+        if camera is not None and hasattr(camera, "status"):
+            cam_status = dict(camera.status())
+        camera_online = bool(cam_status.get("online", self.camera_online))
+        camera_calibrated = bool(cam_status.get("calibrated", self.board_detected))
+        missing_corners = list(cam_status.get("missing_markers", [] if camera_calibrated else [90, 91, 92, 93]))
+        markers_seen = list(cam_status.get("markers_seen", []))
+        cam_robots = dict(cam_status.get("robots", {}))
+
+        # 2. Coordinator Serial check
+        hw_transport = None
+        if not isinstance(self.transport, SimulationTransport):
+            hw_transport = self.transport
+        else:
+            hw_transport = getattr(self, "_saved_hardware_transport", None)
+        coordinator_error: Optional[str] = None
+        if hw_transport is None:
+            try:
+                from .serial_coordinator import open_serial_transport
+
+                hw_transport = open_serial_transport(serial_device)
+                self._saved_hardware_transport = hw_transport
+            except Exception as exc:
+                coordinator_error = str(exc)
+
+        coordinator_connected = hw_transport is not None
+
+        # 3. Ping 6 robots via Coordinator ESP-NOW (ưu tiên điểm danh đồng loạt robot_id=0)
+        robot_checks: List[Dict[str, Any]] = []
+        ping_roster_fn = getattr(hw_transport, "ping_roster", None) if hw_transport is not None else None
+        ping_fn = getattr(hw_transport, "ping_robot", None) if hw_transport is not None else None
+
+        online_set = set()
+        used_batch_roster = False
+        if callable(ping_roster_fn):
+            try:
+                roster_res = ping_roster_fn(timeout_s=0.8)
+                if isinstance(roster_res, dict) and ("online_ids" in roster_res or "missing_ids" in roster_res):
+                    online_set = {int(x) for x in roster_res.get("online_ids", [])}
+                    used_batch_roster = True
+            except Exception:
+                used_batch_roster = False
+
+        online_ids: List[int] = []
+        missing_ids: List[int] = []
+        all_robots_ok = True
+        for rid in range(1, 7):
+            if used_batch_roster:
+                espnow_ok = rid in online_set
+            elif callable(ping_fn):
+                try:
+                    espnow_ok = bool(ping_fn(rid, timeout_s=0.45))
+                except Exception:
+                    espnow_ok = False
+            else:
+                espnow_ok = False
+
+            if espnow_ok:
+                online_ids.append(rid)
+            else:
+                missing_ids.append(rid)
+                all_robots_ok = False
+
+            qr_seen = rid in markers_seen or str(rid) in cam_robots
+            pose_info = cam_robots.get(str(rid)) or cam_robots.get(rid)
+            if rid in self.robots:
+                self.robots[rid].status = "idle" if espnow_ok else "offline"
+            robot_checks.append(
+                {
+                    "robot_id": rid,
+                    "team": 1 if rid <= 3 else 2,
+                    "espnow_ok": espnow_ok,
+                    "qr_seen": qr_seen,
+                    "heading_deg": round(pose_info["heading_deg"], 1) if isinstance(pose_info, dict) and "heading_deg" in pose_info else None,
+                }
+            )
+
+        ready = camera_online and camera_calibrated and coordinator_connected and all_robots_ok
+        if coordinator_connected and hw_transport is not None:
+            self.transport = hw_transport
+            self.physical_position_valid = True
+
+        return self._emit(
+            "hardware_check_result",
+            ready=ready,
+            simulation_mode=isinstance(self.transport, SimulationTransport),
+            camera_online=camera_online,
+            camera_calibrated=camera_calibrated,
+            missing_corners=missing_corners,
+            markers_seen=markers_seen,
+            coordinator_connected=coordinator_connected,
+            coordinator_device=serial_device,
+            coordinator_error=coordinator_error,
+            active_peers=len(online_ids),
+            online_ids=online_ids,
+            missing_ids=missing_ids,
+            robots=robot_checks,
+        )
 
     def telemetry(self) -> Event:
         return self._emit(

@@ -18,9 +18,15 @@ log = logging.getLogger(__name__)
 
 
 class MorrisWebSocketServer:
-    def __init__(self, backend: Optional[MorrisBackend] = None, camera: Any = None) -> None:
+    def __init__(
+        self,
+        backend: Optional[MorrisBackend] = None,
+        camera: Any = None,
+        serial_device: str = "/dev/ttyUSB0",
+    ) -> None:
         self.backend = backend or MorrisBackend()
         self.camera = camera
+        self.serial_device = serial_device
         self.clients: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.backend.subscribe(self._publish)
 
@@ -50,7 +56,12 @@ class MorrisWebSocketServer:
                 int(action["to_node"] if "to_node" in action else action["to"]),
                 None if action.get("robot_id") is None else int(action["robot_id"]),
             )
-            if self.backend.mode == "pva" and self.backend.state.current_player != self.backend.player_team:
+            if (
+                self.backend.mode == "pva"
+                and self.backend.state.winner is None
+                and not self.backend.state.is_draw
+                and self.backend.state.current_player != self.backend.player_team
+            ):
                 self.backend.ai_move()
             return
         if action_type == "reset_game":
@@ -67,6 +78,26 @@ class MorrisWebSocketServer:
             return
         if action_type == "ping":
             self.backend._emit("pong")
+            return
+        if action_type == "set_simulation_mode":
+            enabled = bool(action.get("enabled", True))
+            hw = None
+            if not enabled:
+                try:
+                    from .serial_coordinator import open_serial_transport
+
+                    hw = getattr(self.backend, "_saved_hardware_transport", None) or open_serial_transport(
+                        self.serial_device
+                    )
+                except Exception as exc:
+                    log.warning("Cannot open serial coordinator %s: %s", self.serial_device, exc)
+            self.backend.set_simulation_mode(enabled, hardware_transport=hw)
+            return
+        if action_type == "hardware_check":
+            self.backend.hardware_check(
+                camera=self.camera,
+                serial_device=str(action.get("serial_device", self.serial_device)),
+            )
             return
         if action_type == "set_team_color":
             # Lấy màu từ gói tin WebSocket và gửi lệnh LED tới các xe theo phe
@@ -159,7 +190,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--camera", action="store_true", help="bật MJPEG camera service (cổng --camera-port)")
     parser.add_argument("--camera-port", type=int, default=8080)
-    parser.add_argument("--camera-device", type=int, default=None, help="chỉ số /dev/videoN (mặc định tự dò)")
+    parser.add_argument(
+        "--camera-device",
+        type=lambda v: int(v) if str(v).isdigit() else v,
+        default=None,
+        help="chỉ số /dev/videoN hoặc URL luồng IP Webcam http://... (mặc định tự dò)",
+    )
     parser.add_argument("--serial-device", default="/dev/ttyUSB0", help="serial device for --transport serial")
     return parser.parse_args()
 
@@ -177,7 +213,7 @@ def main() -> None:
 
         from .camera_service import CameraService, serve as serve_camera
 
-        camera = CameraService(device_index=args.camera_device)
+        camera = CameraService(device_index=args.camera_device, allow_three_corner_fallback=True)
         if not camera.calibrated:
             camera.start_calibration()
         camera.start()
@@ -185,7 +221,7 @@ def main() -> None:
         threading.Thread(target=http_server.serve_forever, name="camera-http", daemon=True).start()
         log.info("Camera MJPEG tại http://%s:%d/video", args.host, args.camera_port)
     log.info("Starting %s transport on ws://%s:%d", args.transport, args.host, args.port)
-    asyncio.run(MorrisWebSocketServer(backend, camera).serve(args.host, args.port))
+    asyncio.run(MorrisWebSocketServer(backend, camera, args.serial_device).serve(args.host, args.port))
 
 
 if __name__ == "__main__":
