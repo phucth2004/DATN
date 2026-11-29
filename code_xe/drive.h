@@ -17,6 +17,7 @@ void drive_set(float left, float right);
 void drive_stop(void);
 // Goi thuong xuyen (>=100Hz): doc encoder + gyro, cap nhat g_pose.
 void drive_update(void);
+void drive_encoder_get_ticks(int32_t *ticksA, int32_t *ticksB);
 void drive_set_position(float x_mm, float y_mm);
 void drive_set_heading(float theta);
 bool drive_gyro_ok(void);

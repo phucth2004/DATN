@@ -109,12 +109,14 @@ class MorrisWebSocketServer:
             # Danh sách robot theo phe
             robot_ids = [1, 2, 3] if team == 1 else [4, 5, 6]
             applied = []
+            failed = []
             for robot_id in robot_ids:
                 try:
                     self.backend.set_robot_led(robot_id, r, g, b, brightness)
                     applied.append(robot_id)
                 except Exception as exc:
                     log.warning("set_led robot %d failed: %s", robot_id, exc)
+                    failed.append(robot_id)
             self.backend._emit(
                 "team_color_applied",
                 team=team,
@@ -123,6 +125,7 @@ class MorrisWebSocketServer:
                 b=b,
                 brightness=brightness,
                 applied_robots=applied,
+                failed_robots=failed,
             )
             return
         raise ValueError("unsupported action type: %s" % action_type)

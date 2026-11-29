@@ -1,27 +1,7 @@
 // =============================================================
 // coordinator_esp32.ino
 // Three Men's Morris  -  ESP32 Coordinator Firmware
-// Board: ESP32 38-pin DevKit (ESP32-WROOM-32)
-// =============================================================
-// Architecture (FreeRTOS, dual-core):
-//
-//   Core 0                          Core 1
-//   -------                         -------
-//   task_uart_rx  (prio 4)          task_cmd_handler (prio 3)
-//   task_uart_tx  (prio 5)          task_robot_status (prio 2)
-//   task_heartbeat(prio 1)
-//
-// Queues / sync primitives:
-//   xCmdQueue      PiCommand    (uart_rx -> cmd_handler)
-//   xTxQueue       PiResponse   (any task -> uart_tx)
-//   xRobotRxQueue  RobotStatusPacket (ESP-NOW cb -> robot_status)
-//   xRobotAckEvent EventGroup   (robot_status -> cmd_handler)
-//
-// Pin assignments (ESP32 38-pin DevKit):
-//   GPIO16 = UART2 RX  (connect to Pi TX)
-//   GPIO17 = UART2 TX  (connect to Pi RX)
-//   GPIO2  = Onboard LED (status)
-//   GND    = Common ground with Pi and robots
+// Board: ESP32-CAM (via CH340 UART0)
 // =============================================================
 
 #include <Arduino.h>
@@ -38,21 +18,23 @@
 #include "espnow_robot.h"
 #include "cmd_handler.h"
 
+// Chan toan bo Serial debug ra UART0 de khong lam nhieu khung JSON voi PC/Pi
+#undef Serial
+#define Serial if(0) Serial0
+
 // ─── Shared RTOS primitives ───────────────────────────────────
-QueueHandle_t     xCmdQueue;       // PiCommand
-QueueHandle_t     xTxQueue;        // PiResponse
-QueueHandle_t     xRobotRxQueue;   // RobotStatusPacket
-EventGroupHandle_t xRobotAckEvent; // bits 0-5 = robots 1-6
+QueueHandle_t      xCmdQueue;       // PiCommand
+QueueHandle_t      xTxQueue;        // PiResponse
+QueueHandle_t      xRobotRxQueue;   // RobotStatusPacket
+EventGroupHandle_t xRobotAckEvent;  // bits 0-5 = robots 1-6
 
 // ─── Pin defines ─────────────────────────────────────────────
-#define PIN_LED   33          // LED do tren ESP32-CAM (active LOW); tranh GPIO2 (chan SD/strapping)
+#define PIN_LED   33          // LED do tren ESP32-CAM (active LOW)
 
 // ─── Heartbeat interval ──────────────────────────────────────
 #define HEARTBEAT_INTERVAL_MS 5000
 
-// ─── Task stacks: Arduino-ESP32 tinh theo BYTE ──────────────
-// Moi lan gui JSON dung StaticJsonDocument<512> + PiResponse(514B) tren stack + printf
-// -> can du rong, stack nho se bi "Stack canary watchpoint triggered" va reboot.
+// ─── Task stacks (Arduino-ESP32 tinh theo BYTE) ──────────────
 #define STACK_UART_RX      6144
 #define STACK_UART_TX      3072
 #define STACK_CMD_HANDLER  8192
@@ -61,9 +43,6 @@ EventGroupHandle_t xRobotAckEvent; // bits 0-5 = robots 1-6
 
 // =============================================================
 // Task: uart_rx_task
-// Reads JSON Lines from Pi on UART2.
-// Parses and pushes valid PiCommand to xCmdQueue.
-// Runs on Core 0 (same core as WiFi to avoid contention).
 // =============================================================
 static void task_uart_rx(void *param) {
     char linebuf[PROTO_MAX_BYTES];
@@ -72,18 +51,13 @@ static void task_uart_rx(void *param) {
         uint16_t n = uart_pi_readline(linebuf, sizeof(linebuf), 100);
         if (n == 0) continue;
 
-        Serial.printf("[UART_RX] RAW: %.*s\n", n, linebuf);
-
         bool ok = uart_pi_parse(linebuf, n, &cmd);
         if (!ok) {
-            Serial.println("[UART_RX] Parse error - discarding line");
             uart_pi_send_fault("malformed_packet", -1);
             continue;
         }
 
-        // Block max 200ms if cmd_handler is busy; fault if overloaded
         if (xQueueSend(xCmdQueue, &cmd, pdMS_TO_TICKS(200)) != pdTRUE) {
-            Serial.println("[UART_RX] xCmdQueue full - dropping command");
             uart_pi_send_fault("cmd_queue_full", -1);
         }
     }
@@ -91,8 +65,6 @@ static void task_uart_rx(void *param) {
 
 // =============================================================
 // Task: uart_tx_task
-// Dequeues PiResponse and writes to UART2.
-// Highest priority to ensure Pi doesn't hit ACK timeout.
 // =============================================================
 static void task_uart_tx(void *param) {
     PiResponse resp;
@@ -105,8 +77,6 @@ static void task_uart_tx(void *param) {
 
 // =============================================================
 // Task: cmd_handler_task
-// Processes one PiCommand at a time (serialised by queue).
-// Calls into cmd_handle() which blocks until robot ACK/timeout.
 // =============================================================
 static void task_cmd_handler(void *param) {
     PiCommand cmd;
@@ -119,36 +89,25 @@ static void task_cmd_handler(void *param) {
 
 // =============================================================
 // Task: robot_status_task
-// Consumes RobotStatusPacket from xRobotRxQueue.
-// Updates registry and signals xRobotAckEvent for cmd_handler.
-// Also pushes robot_status events to Pi.
 // =============================================================
 static void task_robot_status(void *param) {
     RobotStatusPacket pkt;
     for (;;) {
         if (xQueueReceive(xRobotRxQueue, &pkt, portMAX_DELAY) != pdTRUE) continue;
 
-        // Update registry
         robot_registry_update(&pkt);
         RobotInfo *ri = robot_registry_get(pkt.robot_id);
         if (!ri) continue;
-
-        Serial.printf("[ROBOT] id=%d status=%d move=%d wp=%d batt=%d%% rssi=%d err=%d\n",
-                      pkt.robot_id, pkt.status,
-                      pkt.move_id, pkt.wp_index, pkt.battery_pct,
-                      pkt.rssi_dbm, pkt.error_code);
 
         const char *state_str = robot_state_str(ri->state);
         char pos[8];
         snprintf(pos, sizeof(pos), "%d", pkt.wp_index);
 
-        // Phan loai tin hieu ACK thanh cong vs tin hieu LOI tuc thoi
         if (pkt.status == ROBOT_STATUS_REACHED ||
             pkt.status == ROBOT_STATUS_ARRIVED ||
             pkt.status == ROBOT_STATUS_PONG) {
             xEventGroupSetBits(xRobotAckEvent, ROBOT_ACK_BIT(pkt.robot_id));
         } else if (pkt.status == ROBOT_STATUS_ERROR) {
-            // Danh thuc handle_waypoint ngay lap tuc bang bit LOI (khong bao nham completed)
             xEventGroupSetBits(xRobotAckEvent, ROBOT_ERR_BIT(pkt.robot_id));
             char msg[64];
             snprintf(msg, sizeof(msg), "robot_%d_error_code_%d",
@@ -156,7 +115,6 @@ static void task_robot_status(void *param) {
             uart_pi_send_fault(msg, pkt.robot_id);
         }
 
-        // Chuyen tiep trang thai tuc thoi len Pi 3 cho moi goi hop le (IDLE, MOVING, ARRIVED, ERROR, PONG)
         uart_pi_send_robot_status(pkt.robot_id, state_str, pos,
                                   pkt.battery_pct, pkt.rssi_dbm);
     }
@@ -164,8 +122,6 @@ static void task_robot_status(void *param) {
 
 // =============================================================
 // Task: heartbeat_task
-// Sends system telemetry (with online_ids & missing_ids) to Pi
-// every HEARTBEAT_INTERVAL_MS and detects offline robots.
 // =============================================================
 static void task_heartbeat(void *param) {
     for (;;) {
@@ -175,18 +131,15 @@ static void task_heartbeat(void *param) {
         for (int i = 1; i <= MAX_ROBOTS; i++) {
             RobotInfo *ri = robot_registry_get(i);
             if (!ri) continue;
-            // Neu xe im lang > 5s, gui goi ping nhac xe phan hoi
             if (ri->state != RSTATE_OFFLINE && (uint32_t)(now - ri->last_seen_ms) > 5000) {
                 espnow_ping(i);
             }
         }
 
-        // Kiem tra cac xe qua han > 10s khong phan hoi -> danh dau OFFLINE va bao ngay len Pi 3
         uint8_t newly_offline[MAX_ROBOTS] = {0};
         uint8_t offline_cnt = robot_registry_check_timeouts(ROBOT_OFFLINE_TIMEOUT_MS, newly_offline);
         for (uint8_t k = 0; k < offline_cnt; k++) {
             uint8_t rid = newly_offline[k];
-            Serial.printf("[HEARTBEAT] Robot %u timed out -> OFFLINE\n", rid);
             uart_pi_send_robot_status(rid, "offline", "UNKNOWN", 0, 0);
         }
 
@@ -201,33 +154,23 @@ static void task_heartbeat(void *param) {
 // setup()
 // =============================================================
 void setup() {
-    Serial.begin(115200);
     delay(300);
-    // Chan doan: ly do reset (3=SW, 4=panic, 5=int WDT, 6=task WDT, 15=brownout) va PSRAM
-    Serial.printf("\n[BOOT] reset_reason=%d psram=%d free_heap=%u\n", (int)esp_reset_reason(),
-                  (int)psramFound(), (unsigned)ESP.getFreeHeap());
     pinMode(PIN_LED, OUTPUT);
     digitalWrite(PIN_LED, HIGH);
 
-    Serial.println("\n[COORDINATOR] Starting Three Men's Morris coordinator...");
-
-    // Create shared RTOS primitives
     xCmdQueue      = xQueueCreate(8,  sizeof(PiCommand));
     xTxQueue       = xQueueCreate(32, sizeof(PiResponse));
     xRobotRxQueue  = xQueueCreate(32, sizeof(RobotStatusPacket));
     xRobotAckEvent = xEventGroupCreate();
 
     if (!xCmdQueue || !xTxQueue || !xRobotRxQueue || !xRobotAckEvent) {
-        Serial.println("[COORDINATOR] FATAL: failed to create RTOS primitives");
         for(;;) vTaskDelay(1000);
     }
 
-    // Subsystem initialisation
     robot_registry_init();
     uart_pi_init();
-    espnow_robot_init();   // also inits WiFi STA
+    espnow_robot_init();
 
-    // Spawn tasks
     xTaskCreatePinnedToCore(task_uart_rx,     "uart_rx",    STACK_UART_RX,
                             NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(task_uart_tx,     "uart_tx",    STACK_UART_TX,
@@ -239,12 +182,11 @@ void setup() {
     xTaskCreatePinnedToCore(task_heartbeat,   "heartbeat",  STACK_HEARTBEAT,
                             NULL, 1, NULL, 0);
 
-    Serial.println("[COORDINATOR] All tasks started. Listening on UART2...");
     digitalWrite(PIN_LED, LOW);
 }
 
 // =============================================================
-// loop() - idle; all work done in tasks
+// loop()
 // =============================================================
 void loop() {
     vTaskDelay(pdMS_TO_TICKS(1000));

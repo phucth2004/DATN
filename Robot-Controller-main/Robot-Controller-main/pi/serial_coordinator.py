@@ -2,6 +2,7 @@
 
 import json
 import math
+import time
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Callable, Dict, List, Optional
@@ -219,4 +220,20 @@ def open_serial_transport(device: str, baudrate: int = 115200, timeout_s: float 
         import serial
     except ImportError as error:
         raise RuntimeError("install the optional 'pyserial' package for hardware mode") from error
-    return SerialCoordinatorTransport(serial.Serial(device, baudrate=baudrate, timeout=timeout_s))
+
+    ser = serial.Serial(
+        port=device,
+        baudrate=baudrate,
+        timeout=timeout_s,
+        dsrdtr=False,
+        rtscts=False,
+    )
+    try:
+        ser.rts = False
+        ser.dtr = False
+        time.sleep(2.5)
+        ser.reset_input_buffer()
+    except Exception:
+        ser.close()
+        raise
+    return SerialCoordinatorTransport(ser)

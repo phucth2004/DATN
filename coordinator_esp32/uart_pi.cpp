@@ -7,15 +7,22 @@
 #include <string.h>
 #include <stdio.h>
 
-// Declared in main sketch, shared across modules
 extern QueueHandle_t xTxQueue;
 
-static HardwareSerial PiSerial(UART_PI_PORT);
+#if UART_PI_PORT == 0
+  #define PiSerial Serial
+#else
+  static HardwareSerial PiSerial(UART_PI_PORT);
+#endif
 
 // ─── Init ──────────────────────────────────────────────────────
 void uart_pi_init(void) {
-    PiSerial.setRxBufferSize(PROTO_MAX_BYTES * 4);   // phai goi TRUOC begin() tren core 3.x
+    PiSerial.setRxBufferSize(PROTO_MAX_BYTES * 4);
+#if UART_PI_PORT == 0
+    PiSerial.begin(UART_PI_BAUD);
+#else
     PiSerial.begin(UART_PI_BAUD, SERIAL_8N1, UART_PI_RX_PIN, UART_PI_TX_PIN);
+#endif
 }
 
 // ─── Read one JSON-Lines line ──────────────────────────────────
@@ -32,14 +39,13 @@ uint16_t uart_pi_readline(char *buf, uint16_t max_len, uint32_t timeout_ms) {
             if (idx < max_len - 1) {
                 buf[idx++] = c;
             } else {
-                // Line too long — discard remainder until newline
                 while (PiSerial.available() && PiSerial.read() != '\n');
                 return 0;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(1));
     }
-    return 0; // timeout
+    return 0;
 }
 
 // ─── Parse incoming JSON line into PiCommand ──────────────────
@@ -50,7 +56,6 @@ bool uart_pi_parse(const char *buf, uint16_t len, PiCommand *out_cmd) {
     DeserializationError err = deserializeJson(doc, buf, len);
     if (err) return false;
 
-    // Validate envelope
     if (!doc.containsKey("version") || (int)doc["version"] != PROTO_VERSION) return false;
     if (!doc.containsKey("seq") || !doc["seq"].is<int>())                   return false;
     if (!doc.containsKey("type") || !doc["type"].is<const char*>())         return false;
@@ -73,10 +78,9 @@ bool uart_pi_parse(const char *buf, uint16_t len, PiCommand *out_cmd) {
         wp.y_mm                     = (int16_t)(int)payload["y_mm"];
         wp.heading_mrad             = (int16_t)(int)payload["heading_mrad"];
         wp.speed                    = (uint8_t)(int)payload["speed"];
-        // Basic sanity checks (mirrors coordinator_protocol.py validation)
-        if (wp.robot_id < 1 || wp.robot_id > 6)    return false;
+        if (wp.robot_id < 1 || wp.robot_id > 6)            return false;
         if (wp.wp_count == 0 || wp.wp_index >= wp.wp_count) return false;
-        if (wp.speed > 255)                         return false;
+        if (wp.speed > 255)                                 return false;
         return true;
     }
 
@@ -116,7 +120,6 @@ bool uart_pi_parse(const char *buf, uint16_t len, PiCommand *out_cmd) {
         PingCmd &pc   = out_cmd->ping;
         pc.seq        = seq;
         int rid       = payload.containsKey("robot_id") ? (int)payload["robot_id"] : 0;
-        // rid == 0: diem danh toan bo 6 xe; rid == 1..6: ping le 1 xe
         if (rid < 0 || rid > MAX_ROBOTS) return false;
         pc.robot_id   = (uint8_t)rid;
         return true;
@@ -152,7 +155,7 @@ void uart_pi_send_ack(uint16_t seq, const char *status_str) {
     _enqueue_json(doc);
 }
 
-// ─── PING / Roster ACK (includes online_ids & missing_ids) ───
+// ─── PING / Roster ACK ───────────────────────────────────────
 void uart_pi_send_ping_ack(uint16_t seq, const char *status_str,
                            uint8_t target_robot_id, const RosterSummary *roster) {
     StaticJsonDocument<PROTO_MAX_BYTES> doc;
@@ -180,7 +183,7 @@ void uart_pi_send_ping_ack(uint16_t seq, const char *status_str,
 // ─── Robot status push ───────────────────────────────────────
 void uart_pi_send_robot_status(uint8_t robot_id, const char *status_str,
                                const char *position, uint8_t battery, int8_t rssi_dbm) {
-    static uint16_t s_seq = 0x8000; // use high range to differ from Pi seq
+    static uint16_t s_seq = 0x8000;
     StaticJsonDocument<PROTO_MAX_BYTES> doc;
     doc["version"] = PROTO_VERSION;
     doc["seq"]     = s_seq++;
@@ -207,7 +210,7 @@ void uart_pi_send_fault(const char *message, int robot_id) {
     _enqueue_json(doc);
 }
 
-// ─── System info / telemetry (with online_ids & missing_ids) ─
+// ─── System info / telemetry ─────────────────────────────────
 void uart_pi_send_system_info(const RosterSummary *roster, uint32_t free_heap) {
     static uint16_t s_seq = 0xE000;
     StaticJsonDocument<PROTO_MAX_BYTES> doc;
@@ -232,8 +235,7 @@ void uart_pi_send_system_info(const RosterSummary *roster, uint32_t free_heap) {
     _enqueue_json(doc);
 }
 
-// ─── Low-level TX (called by uart_tx_task) ───────────────────
-// Exposed as global so the task can call it directly
+// ─── Low-level TX ────────────────────────────────────────────
 void uart_pi_write_response(const PiResponse *resp) {
     PiSerial.write((const uint8_t*)resp->buf, resp->len);
 }

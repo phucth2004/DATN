@@ -1,10 +1,11 @@
 """Tests for the Pi Serial Coordinator adapter using a fake serial port."""
 
 import unittest
+from unittest.mock import patch
 
 from .board_planner import MotionPath
 from .coordinator_protocol import decode_message, encode_message
-from .serial_coordinator import SerialCoordinatorTransport
+from .serial_coordinator import SerialCoordinatorTransport, open_serial_transport
 
 
 class FakeSerial:
@@ -30,6 +31,55 @@ def _two_waypoint_path() -> MotionPath:
 
 
 class SerialCoordinatorTests(unittest.TestCase):
+    def test_open_serial_disables_control_lines_waits_and_clears_input(self):
+        events = []
+
+        class OpenedSerial:
+            @property
+            def rts(self):
+                return True
+
+            @rts.setter
+            def rts(self, value):
+                events.append(("rts", value))
+
+            @property
+            def dtr(self):
+                return True
+
+            @dtr.setter
+            def dtr(self, value):
+                events.append(("dtr", value))
+
+            def reset_input_buffer(self):
+                events.append("reset_input_buffer")
+
+            def close(self):
+                events.append("close")
+
+        opened_serial = OpenedSerial()
+
+        class FakeSerialModule:
+            @staticmethod
+            def Serial(**kwargs):
+                events.append(("open", kwargs))
+                return opened_serial
+
+        with patch.dict("sys.modules", {"serial": FakeSerialModule}), patch(
+            "pi.serial_coordinator.time.sleep", side_effect=lambda delay: events.append(("sleep", delay))
+        ):
+            transport = open_serial_transport("/dev/ttyUSB1", baudrate=115200, timeout_s=0.1)
+
+        self.assertIs(transport.serial_port, opened_serial)
+        self.assertEqual(events[0], ("open", {
+            "port": "/dev/ttyUSB1",
+            "baudrate": 115200,
+            "timeout": 0.1,
+            "dsrdtr": False,
+            "rtscts": False,
+        }))
+        self.assertEqual(events[1:], [("rts", False), ("dtr", False), ("sleep", 2.5), "reset_input_buffer"])
+
     def test_execute_sends_each_trajectory_waypoint(self):
         serial_port = FakeSerial()
         transport = SerialCoordinatorTransport(serial_port, ack_timeout_s=0.01)

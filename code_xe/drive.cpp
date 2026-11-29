@@ -31,6 +31,7 @@ static void IRAM_ATTR isr_enc_b() {
 #define MPU_ADDR 0x68
 static bool s_gyroOk = false;
 static float s_gyroBias = 0.0f;   // deg/s
+static uint8_t s_gyroReadFailures = 0;
 bool drive_gyro_ok(void) { return s_gyroOk; }
 
 static bool mpu_read_gz(float *dps) {
@@ -129,9 +130,13 @@ void drive_update(void) {
     if (s_gyroOk && dt > 0.0f && dt < 0.1f) {
         float gz;
         if (mpu_read_gz(&gz)) {
+            s_gyroReadFailures = 0;
             // gz>0 = nguoc chieu kim dong ho (truc Z len); khung y xuong -> doi dau qua GYRO_SIGN
             float dth_gyro = GYRO_SIGN * (gz - s_gyroBias) * (float)M_PI / 180.0f * dt;
             dth = GYRO_WEIGHT * dth_gyro + (1.0f - GYRO_WEIGHT) * dth_enc;
+        } else if (++s_gyroReadFailures >= GYRO_READ_FAILURE_LIMIT) {
+            s_gyroOk = false;
+            Serial.println("[IMU] mat ket noi MPU6050, tiep tuc bang encoder");
         }
     }
 #endif
@@ -139,4 +144,11 @@ void drive_update(void) {
     g_pose.x_mm += ds * cosf(mid);
     g_pose.y_mm += ds * sinf(mid);
     g_pose.theta = drive_wrap_pi(g_pose.theta + dth);
+}
+
+void drive_encoder_get_ticks(int32_t *ticksA, int32_t *ticksB) {
+    noInterrupts();
+    if (ticksA) *ticksA = s_ticksA;
+    if (ticksB) *ticksB = s_ticksB;
+    interrupts();
 }

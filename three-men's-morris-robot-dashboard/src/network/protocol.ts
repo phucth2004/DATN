@@ -80,6 +80,8 @@ export type WSServerEvent =
       g: number;
       b: number;
       brightness: number;
+      applied_robots?: number[];
+      failed_robots?: number[];
     }
   | {
       type: 'simulation_mode';

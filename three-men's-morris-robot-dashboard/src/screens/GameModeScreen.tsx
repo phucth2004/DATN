@@ -80,6 +80,8 @@ export const GameModeScreen: React.FC<GameModeScreenProps> = ({ onStartGame, onB
   const [team2Color, setTeam2Color] = useState<string>('#f97316');
   const [isSimulated, setIsSimulated] = useState<boolean>(wsService.isSimulated);
   const [showPreFlightModal, setShowPreFlightModal] = useState<boolean>(false);
+  const [ledApplyStatus, setLedApplyStatus] = useState<'idle' | 'connecting' | 'sending' | 'success' | 'error'>('idle');
+  const [ledApplyResults, setLedApplyResults] = useState<Partial<Record<1 | 2, { applied: number[]; failed: number[] }>>>({});
 
   const [preFlight, setPreFlight] = useState<PreFlightState>({
     checking: false,
@@ -120,6 +122,13 @@ export const GameModeScreen: React.FC<GameModeScreenProps> = ({ onStartGame, onB
             qr_seen: r.qr_seen || prev.markersSeen.includes(r.robot_id),
           })),
         }));
+      } else if (event.type === 'team_color_applied') {
+        const robotIds = event.team === 1 ? [1, 2, 3] : [4, 5, 6];
+        const applied = event.applied_robots ?? [];
+        const failed = event.failed_robots ?? robotIds.filter((id) => !applied.includes(id));
+        setLedApplyResults((prev) => ({ ...prev, [event.team]: { applied, failed } }));
+      } else if (event.type === 'fault') {
+        setLedApplyStatus((prev) => (prev === 'connecting' || prev === 'sending' ? 'error' : prev));
       }
     });
     return () => unsubscribe();
@@ -227,6 +236,44 @@ export const GameModeScreen: React.FC<GameModeScreenProps> = ({ onStartGame, onB
     preFlight.cameraCalibrated &&
     preFlight.coordinatorConnected &&
     espnowReadyCount === 6;
+
+  useEffect(() => {
+    if (!ledApplyResults[1] || !ledApplyResults[2]) return;
+    setLedApplyStatus(
+      ledApplyResults[1].failed.length === 0 && ledApplyResults[2].failed.length === 0 ? 'success' : 'error',
+    );
+  }, [ledApplyResults]);
+
+  const applyLedColors = async () => {
+    sound.playClick();
+    setIsSimulated(false);
+    setLedApplyStatus('connecting');
+    setLedApplyResults({});
+    wsService.setSimulationMode(false);
+    wsService.connect();
+
+    const deadline = Date.now() + 5000;
+    while (!wsService.isConnected && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!wsService.isConnected) {
+      setLedApplyStatus('error');
+      return;
+    }
+
+    const toRgb = (hex: string) => ({
+      r: parseInt(hex.slice(1, 3), 16),
+      g: parseInt(hex.slice(3, 5), 16),
+      b: parseInt(hex.slice(5, 7), 16),
+    });
+    setLedApplyStatus('sending');
+    wsService.send({ type: 'set_team_color', team: 1, ...toRgb(team1Color), brightness: 200 });
+    wsService.send({ type: 'set_team_color', team: 2, ...toRgb(team2Color), brightness: 200 });
+
+    setTimeout(() => {
+      setLedApplyStatus((status) => (status === 'sending' ? 'error' : status));
+    }, 125000);
+  };
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-between p-4 sm:p-6 select-none relative">
@@ -493,6 +540,32 @@ export const GameModeScreen: React.FC<GameModeScreenProps> = ({ onStartGame, onB
                 <span className="text-[10px] font-mono text-slate-400">{team2Color.toUpperCase()}</span>
               </div>
             </div>
+          </div>
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={applyLedColors}
+              disabled={ledApplyStatus === 'connecting' || ledApplyStatus === 'sending'}
+              className="w-full rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-700 px-4 py-3 text-sm font-extrabold text-slate-950 disabled:text-slate-400 transition-colors"
+            >
+              {ledApplyStatus === 'connecting'
+                ? 'ĐANG KẾT NỐI BACKEND...'
+                : ledApplyStatus === 'sending'
+                ? 'ĐANG GỬI LỆNH ĐỔI MÀU...'
+                : 'GỬI MÀU LED TỚI 6 XE (KHÔNG CẦN CAMERA)'}
+            </button>
+            {ledApplyStatus !== 'idle' && (
+              <p className={`text-xs text-center ${ledApplyStatus === 'error' ? 'text-rose-300' : 'text-cyan-200'}`}>
+                {ledApplyStatus === 'connecting'
+                  ? 'Đang kết nối WebSocket tới backend phần cứng.'
+                  : ledApplyStatus === 'sending'
+                  ? 'Đang chờ Coordinator xác nhận lệnh cho hai đội.'
+                  : ledApplyStatus === 'success'
+                  ? 'Coordinator đã xác nhận lệnh gửi cho cả hai đội.'
+                  : `Có xe chưa nhận được xác nhận: ${[...(ledApplyResults[1]?.failed ?? []), ...(ledApplyResults[2]?.failed ?? [])].join(', ') || 'không kết nối được backend hoặc quá thời gian chờ'}.`}
+              </p>
+            )}
           </div>
 
           <div className="border-t border-slate-800" />

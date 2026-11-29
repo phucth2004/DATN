@@ -9,6 +9,9 @@
 #include <string.h>
 #include <stdio.h>
 
+#undef Serial
+#define Serial if(0) Serial0
+
 // Shared event group: bit N-1 = robot N ACK received (robots 1-6 -> bits 0-5)
 extern EventGroupHandle_t xRobotAckEvent;
 

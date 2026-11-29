@@ -9,6 +9,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
+#undef Serial
+#define Serial if(0) Serial0
+
 // Shared queues (declared in main sketch)
 extern QueueHandle_t xRobotRxQueue;
 

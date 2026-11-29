@@ -56,6 +56,35 @@ class WebSocketServerTests(unittest.TestCase):
         self.assertEqual(len(ai_decisions), 2)
         self.assertEqual(sum(cell is not None for cell in server.backend.state.board), 4)
 
+    def test_team_color_requires_hardware_and_reports_robot_results(self):
+        class FakeLedTransport:
+            def __init__(self):
+                self.robots = []
+
+            def set_led(self, robot_id, r, g, b, brightness):
+                self.robots.append((robot_id, r, g, b, brightness))
+                return True
+
+        transport = FakeLedTransport()
+        server = MorrisWebSocketServer(backend=MorrisBackend(transport=transport))
+        events = []
+        server.backend.subscribe(events.append)
+
+        server._handle_action({"type": "set_team_color", "team": 1, "r": 12, "g": 34, "b": 56})
+
+        self.assertEqual([entry[0] for entry in transport.robots], [1, 2, 3])
+        result = next(event for event in events if event["type"] == "team_color_applied")
+        self.assertEqual(result["applied_robots"], [1, 2, 3])
+        self.assertEqual(result["failed_robots"], [])
+
+        sim_server = MorrisWebSocketServer()
+        sim_events = []
+        sim_server.backend.subscribe(sim_events.append)
+        sim_server._handle_action({"type": "set_team_color", "team": 2, "r": 1, "g": 2, "b": 3})
+        sim_result = next(event for event in sim_events if event["type"] == "team_color_applied")
+        self.assertEqual(sim_result["applied_robots"], [])
+        self.assertEqual(sim_result["failed_robots"], [4, 5, 6])
+
 
 if __name__ == "__main__":
     unittest.main()

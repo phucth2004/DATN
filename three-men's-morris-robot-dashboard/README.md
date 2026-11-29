@@ -30,3 +30,10 @@ transport; it does not switch to a separate browser game engine.
 The game screen expects an MJPEG camera endpoint at
 `http://<pi-ip>:8080/video`. The host is taken from the browser URL, so the
 dashboard and camera service should be reached through the Pi's address.
+
+To test vehicle LED colors without camera setup, run the backend with
+`--transport serial` and omit `--camera`, then use **GỬI MÀU LED TỚI 6 XE**
+on the game-mode screen. The Coordinator must be connected to the backend's
+serial device (default `/dev/ttyUSB0`), and the vehicles must have firmware
+with the `ROBOT_CMD_SET_LED` handler flashed. This test does not synchronize
+vehicle positions; do not issue game moves until the camera is configured.

@@ -11,6 +11,8 @@ typedef enum : uint8_t {
     ROBOT_CMD_EMERGENCY_STOP = 0x02,
     ROBOT_CMD_PING           = 0x03,
     ROBOT_CMD_SET_LED        = 0x04,  // Đặt màu 5 LED RGB trên thân xe
+    ROBOT_CMD_LINE_RUN       = 0x05,  // speed: 1 = bat, 0 = tat che do bam line
+    ROBOT_CMD_STATUS_LED    = 0x06,  // speed: 1 = bat, 0 = tat LED trang thai GPIO2
 } RobotCmdType;
 
 // ----- Status codes (Robot -> Coordinator) -------------------

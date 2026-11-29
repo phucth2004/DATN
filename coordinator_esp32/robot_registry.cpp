@@ -2,6 +2,9 @@
 #include <Arduino.h>
 #include <string.h>
 
+#undef Serial
+#define Serial if(0) Serial0
+
 static RobotInfo g_robots[MAX_ROBOTS];
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 

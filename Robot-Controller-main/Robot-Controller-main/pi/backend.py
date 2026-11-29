@@ -541,14 +541,15 @@ class MorrisBackend:
     def set_robot_led(self, robot_id: int, r: int, g: int, b: int, brightness: int = 200) -> None:
         """Gửi lệnh đổi màu LED tới xe robot thông qua transport.
 
-        Trong chế độ simulation, bỏ qua (không lỗi).
-        Trong chế độ hardware, gọi set_led trên serial transport nếu hỗ trợ.
+        Lệnh LED yêu cầu transport phần cứng và phải nhận ACK từ Coordinator.
         """
         if isinstance(self.transport, SimulationTransport):
-            return
+            raise RuntimeError("LED control requires hardware mode; simulation does not send ESP-NOW")
         set_led_fn = getattr(self.transport, "set_led", None)
-        if callable(set_led_fn):
-            set_led_fn(robot_id, r, g, b, brightness)
+        if not callable(set_led_fn):
+            raise RuntimeError("Current hardware transport does not support LED commands")
+        if not set_led_fn(robot_id, r, g, b, brightness):
+            raise RuntimeError("Coordinator did not acknowledge LED command for robot %d" % robot_id)
 
     def set_simulation_mode(self, enabled: bool, hardware_transport: Any = None) -> Event:
         """Chuyển đổi linh hoạt giữa chế độ Mô phỏng Demo và Phần cứng Thực tế."""
